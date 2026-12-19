@@ -1,0 +1,259 @@
+(function () {
+    'use strict';
+
+    // ================= DOUBLE-PASTE GUARD =================
+    if (window.__clippy && typeof window.__clippy.destroy === 'function') {
+        try { window.__clippy.destroy(); } catch (e) {}
+    }
+
+    // ================= CONFIG =================
+    const DEFAULT_CONFIG = {
+        jkoSec: 3, jkoDelay: 2, jkoCycles: 20,
+        accent: '#00E676', widgetBg: 'rgba(243, 243, 243, 0.85)',
+        scale: 1, ghostOpacity: 0.15,
+        weatherUnit: 'F', weatherType: 'feels',
+        darkModeUI: true, darkModeBG: true,
+        saveEnabled: true, muted: false, showLocation: false,
+        version: 'V4.2',
+        julianDate: false, utcClock: false, autoCheck: false,
+        cdseSpeed: 2, speedTestBytes: 5000000, layout: 'auto',
+        hiddenCerts: {}, simpleMode: false, nightAuto: true, winW: 470, winH: 0,
+        // 🚨 NEW STEALTH & MODE FLAGS
+        improveMode: true,
+        disableTelemetry: true,
+        disablePerformanceObserver: true,
+        disableAudio: true,
+        disableGeolocation: true,
+        disableConsoleLogging: true
+    };
+
+    let state = {
+        isRunning: false, isPaused: false, mode: 'home', cycle: 0, failCount: 0,
+        uptimeStart: Date.now(), isGhost: false, isTurbo: false,
+        timer: null, nextCycle: null, audioCtx: null,
+        config: { ...DEFAULT_CONFIG },
+        isMinimized: false, isHidden: false, lastSpacePress: 0,
+        infoRemaining: 0, downMbps: 0, downAt: 0,
+        cdsePlaying: false, cdseBusy: false, cdsePresses: 0,
+        cdseInteractPaused: false, cdseX: false, cdseTimer: null,
+        testAt: {}, testMs: {}, closeArmed: false, clearArmed: false,
+        simpleMode: false, detected: 'none',
+        // 🚨 NEW MODE STATE
+        activeMode: 'improve', // 'improve' or 'legacy'
+        xrayActive: false,
+        zombieActive: false
+    };
+
+    if (state.config.saveEnabled && localStorage.getItem('clippy_win11_config')) {
+        try { state.config = { ...DEFAULT_CONFIG, ...JSON.parse(localStorage.getItem('clippy_win11_config')) }; } catch (e) {}
+        state.config.hiddenCerts = state.config.hiddenCerts || {};
+    }
+    state.simpleMode = !!state.config.simpleMode;
+    const saveSettings = () => {
+        state.config.simpleMode = state.simpleMode;
+        if (state.config.saveEnabled) localStorage.setItem('clippy_win11_config', JSON.stringify(state.config));
+        else localStorage.removeItem('clippy_win11_config');
+    };
+
+    const intervals = [];
+    const track = (id) => { intervals.push(id); return id; };
+
+    // ================= STEALTH PATCHES (APPLIED IMMEDIATELY) =================
+    const applyStealth = () => {
+        if (state.config.disableTelemetry) {
+            const origFetch = window.fetch;
+            window.fetch = (...args) => {
+                const url = args[0]?.toString?.() || '';
+                if (url.includes('ipapi.co') || url.includes('wttr.in') || url.includes('open-meteo.com') || url.includes('air-quality-api.open-meteo.com')) {
+                    return Promise.resolve({ ok: false, status: 0 });
+                }
+                return origFetch(...args);
+            };
+        }
+
+        if (state.config.disablePerformanceObserver) {
+            window.PerformanceObserver = class {};
+        }
+
+        if (state.config.disableAudio) {
+            window.AudioContext = window.webkitAudioContext = class {};
+        }
+
+        if (state.config.disableGeolocation) {
+            navigator.geolocation = { getCurrentPosition: () => Promise.reject(new Error('Denied')), watchPosition: () => 0, clearWatch: () => {} };
+        }
+
+        if (state.config.disableConsoleLogging) {
+            ['log','warn','error','info','debug'].forEach(m => console[m] = () => {});
+        }
+    };
+    applyStealth();
+
+    // ================= SCORM DETECTION (IMPROVED) =================
+    var API_1484_11 = null;
+    function detectSCORM() {
+        let api = null;
+
+        const findAPI = (doc) => {
+            try {
+                if (doc.API_1484_11) return doc.API_1484_11;
+                if (doc.scorm) return doc.scorm;
+                for (let i = 0; i < doc.frames.length; i++) {
+                    const f = doc.frames[i];
+                    try {
+                        if (f.API_1484_11) return f.API_1484_11;
+                        if (f.scorm) return f.scorm;
+                        if (f.document) {
+                            const deep = findAPI(f.document);
+                            if (deep) return deep;
+                        }
+                    } catch (e) {}
+                }
+            } catch (e) {}
+            return null;
+        };
+
+        const pmHandler = (e) => {
+            if (e.data?.type === 'SCORM_READY' && e.data?.api) {
+                api = e.data.api;
+                window.removeEventListener('message', pmHandler);
+            }
+        };
+        window.addEventListener('message', pmHandler);
+
+        const mo = new MutationObserver(() => {
+            if (!api) api = findAPI(document);
+        });
+        mo.observe(document.body, { childList: true, subtree: true });
+
+        return () => {
+            mo.disconnect();
+            window.removeEventListener('message', pmHandler);
+            return api;
+        };
+    }
+    const getAPI = detectSCORM();
+
+    // ================= AUDIO (STEALTH-CONDITIONAL) =================
+    const playSound = (type) => {
+        if (state.config.muted || state.config.disableAudio) return;
+        try {
+            if (!state.audioCtx) state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = state.audioCtx.createOscillator(), gain = state.audioCtx.createGain();
+            osc.connect(gain); gain.connect(state.audioCtx.destination);
+            if (type === 'chime') {
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(523.25, state.audioCtx.currentTime);
+                osc.frequency.setValueAtTime(392.00, state.audioCtx.currentTime + 0.1);
+                gain.gain.setValueAtTime(0.5, state.audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, state.audioCtx.currentTime + 1.5);
+                osc.start(); osc.stop(state.audioCtx.currentTime + 1.5);
+            } else {
+                osc.type = 'square'; osc.frequency.value = 600;
+                gain.gain.setValueAtTime(0.1, state.audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, state.audioCtx.currentTime + 0.1);
+                osc.start(); osc.stop(state.audioCtx.currentTime + 0.1);
+            }
+        } catch (e) {}
+    };
+
+    // ================= HELPERS =================
+    let blinker = null;
+    const startBlink = () => { if (!blinker) blinker = setInterval(() => document.title = document.title.includes("✅") ? "Clippy.B" : "Completed ✅", 800); };
+    const stopBlink = () => { clearInterval(blinker); blinker = null; document.title = "Clippy.B"; };
+
+    const LOCATIONS = [
+        { bottom: '20px', left: '50%', transform: 'translateX(-50%) scale(var(--widget-scale))', top: 'auto', right: 'auto' },
+        { top: '20px', left: '20px', transform: 'none', bottom: 'auto', right: 'auto' },
+        { top: '20px', right: '20px', left: 'auto', transform: 'none', bottom: 'auto' },
+        { bottom: '20px', right: '20px', top: 'auto', left: 'auto', transform: 'none' },
+        { bottom: '20px', left: '20px', transform: 'none', top: 'auto', right: 'auto' }
+    ];
+    let currentLocationIndex = 0;
+
+    const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+    const layoutMode = () => (state.config.layout === 'auto') ? (isMac ? 'mac' : 'win') : state.config.layout;
+
+    // ================= CERT DATA =================
+    const ATIS = 'https://learn.atis.army.mil/learning/course/index.php?mycards=0&filters%5Battributes%5D=&filters%5Blearningtemplate%5D=&filters%5Bcategoryid%5D=0&search=';
+    const JKO_MAIN = 'https://jkodirect.jten.mil/Atlas2/html/scorm2004/course/Course_main.jsp';
+    const CERTS = [
+        { name: 'Level 1 Antiterrorism',   url: JKO_MAIN },
+        { name: 'ATIS Dashboard',           url: 'https://atis.okta.mil/app/UserHome' },
+        { name: 'SERE',                     url: JKO_MAIN },
+        { name: 'OpSec',                    url: ATIS + 'OpSec' },
+        { name: 'DLIFLC',                   url: 'https://jkodirect.jten.mil/Atlas2/page/desktop/DesktopHome.jsf' },
+        { name: 'Cyber Awareness',          url: ATIS + 'Cyber+Awareness' },
+        { name: 'Security Training-Annual', url: ATIS + 'Security+Training' },
+        { name: 'InfoSec Program Training', url: ATIS + 'Security+Program+Training' },
+        { name: 'InfoSec',                  url: ATIS + 'Information+Security' },
+        { name: 'Tarp',                     url: ATIS + 'Tarp' },
+        { name: 'CDSE IF130.16',            url: 'https://securityawareness.dcsa.mil/disclosure/index.html' },
+        { name: 'CDSE IF141.16',            url: 'https://securityawareness.dcsa.mil/cui/index.html' },
+        { name: 'CDSE IF103.16',            url: 'https://securityawareness.dcsa.mil/derivative/index.htm' },
+        { name: 'Travel 101',               url: 'https://www.travel.dod.mil/Training/' }
+    ];
+    const visibleCerts = () => CERTS.map((c, i) => ({ c, i })).filter(o => !state.config.hiddenCerts[o.c.name]);
+
+    const LOG_KEY = 'clippy_win11_log';
+    const SESSION_KEY = 'clippy_win11_session';
+    const getLog = () => { try { return JSON.parse(localStorage.getItem(LOG_KEY) || '{}'); } catch (e) { return {}; } };
+    const setLog = (o) => localStorage.setItem(LOG_KEY, JSON.stringify(o));
+    const markDone = (name) => {
+        const log = getLog(); const now = Date.now();
+        log[name] = { doneAt: now, expiry: now + 1000 * 60 * 60 * 24 * 273 };
+        setLog(log); playSound('click'); renderAbout(); renderCerts(); renderCertFilter();
+    };
+    const ago = (t) => {
+        const d = Date.now() - t, day = Math.floor(d / 864e5);
+        if (day > 0) return day + 'd ago';
+        const h = Math.floor(d / 36e5); if (h > 0) return h + 'h ago';
+        return Math.floor(d / 6e4) + 'm ago';
+    };
+    const until = (t) => { const d = t - Date.now(); return d <= 0 ? 'expired' : Math.floor(d / 864e5) + 'd left'; };
+
+    // ================= DATE / TIME =================
+    const MONTHS = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+    const DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+    const FULLMONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+    const pad = (n, l = 2) => String(n).padStart(l, '0');
+    const dayOfYear = (d) => Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 864e5);
+    const dateStr = (d) => `${pad(d.getDate())}${MONTHS[d.getMonth()]}${String(d.getFullYear()).slice(-2)}`;
+    const julianStr = (d) => `${String(d.getFullYear()).slice(-2)}${pad(dayOfYear(d), 3)}`;
+    const dateFootnote = (d) => `${DAYS[d.getDay()]}, ${FULLMONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}${state.config.julianDate ? ' (Julian YYDDD)' : ''}`;
+    const tzName = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) { return 'local'; } };
+    const tzOffset = () => { const o = -new Date().getTimezoneOffset() / 60; return 'UTC' + (o >= 0 ? '+' : '') + o; };
+    const tzFootnote = () => `Time zone: ${tzName()} (${tzOffset()}) · click toggles ${state.config.utcClock ? 'LOCAL' : 'UTC'}`;
+    const myDate = (t) => { const d = new Date(t); return `${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(-2)}`; };
+    const mmss = (ms) => { const s = Math.floor(ms / 1000); return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`; };
+
+    // ================= COLORS =================
+    const IDLE = '#808080';
+    const speedColor = (mbps) => {
+        if (!state.downAt || Date.now() - state.downAt > 3000) return IDLE;
+        if (mbps >= 10) return '#00E676';
+        if (mbps >= 2) return '#FFD54F';
+        return '#FF5252';
+    };
+    const mbpsColor = (m) => m >= 10 ? '#00E676' : (m >= 2 ? '#FFD54F' : '#FF5252');
+    const latColor = (ms) => ms == null ? IDLE : (ms >= 9999 ? '#FF5252' : (ms < 300 ? '#00E676' : (ms < 800 ? '#FFD54F' : '#FF5252')));
+    const BOX_FOOT = 'Click to test · green <300ms · yellow <800ms · red slow/down · resets to "test" after 5 min';
+
+    function initSpeed() {
+        try {
+            const po = new PerformanceObserver((list) => {
+                const e = list.getEntries().slice(-1)[0];
+                if (e && e.duration > 0 && e.transferSize > 0) {
+                    state.downMbps = (e.transferSize * 8) / (e.duration / 1000) / 1e6;
+                    state.downAt = Date.now();
+                }
+            });
+            po.observe({ entryTypes: ['resource'] });
+        } catch (e) {}
+        track(setInterval(renderSpeeds, 1000));
+        track(setInterval(expireBoxes, 15000));
+        track(setInterval(saveSession, 5000));
+    }
+    const renderSpeeds = () => {
+        const up = els.spdUp, down = els.spdDown; if (!up || !down) return;
+        up.style.color = IDLE; up.querySelector('b').innerText = '--';
